@@ -33,6 +33,8 @@ from persistence.housekeeping.maintenance import (
     ForeignOrigin,
     ForeignTurn,
     ImportResult,
+    OrphanReferenceReport,
+    OrphanReferenceViolation,
     PruneCandidate,
     PruneCriteria,
     PruneReclaimEstimate,
@@ -467,6 +469,39 @@ class InMemoryMaintenance:
     def compact_settled_results(self) -> int:
         """Reference limit: stored results are kept whole (session retirement does not compact them here either)."""
         return 0
+
+    def inspect_orphan_references(self) -> OrphanReferenceReport:
+        """The reference's dangling references as (child table, parent table) counts.
+
+        Mirrors the SQLite probe over the reference's own namespaces: session rows
+        for parent edges, transcript rows for messages, the usage table and topic
+        bindings. It never mutates anything.
+        """
+        store = self._backend.scope_store(self._scope)
+        sessions: dict[str, Any] = store.get("sessions", {})
+        counts: dict[tuple[str, str], int] = {}
+
+        def add(child: str, parent: str, rows: int) -> None:
+            if rows:
+                counts[(child, parent)] = counts.get((child, parent), 0) + rows
+
+        for row in sessions.values():
+            parent_id = row.get("parent_session_id")
+            if parent_id and parent_id not in sessions:
+                add("sessions", "sessions", 1)
+        for session_id, transcript in store.get("messages", {}).get("transcripts", {}).items():
+            if session_id not in sessions:
+                add("messages", "sessions", len(transcript.rows))
+        for session_id in store.get("usage", {}).get("sessions", {}):
+            if session_id not in sessions:
+                add("session_model_usage", "sessions", 1)
+        for binding in store.get("topic_bindings", {}).values():
+            if binding.session_id not in sessions:
+                add("telegram_dm_topic_bindings", "sessions", 1)
+        return OrphanReferenceReport(tuple(
+            OrphanReferenceViolation(child, parent, rows)
+            for (child, parent), rows in sorted(counts.items())
+        ))
 
     def auto_archive_lineage(self, session_id: SessionId) -> bool:
         table = self._rows()

@@ -1,6 +1,6 @@
 """Session maintenance contract: prune, orphan and ghost sweeps, idle archive, logical export and import, foreign import, backend heartbeats and the worktree retention reads.
 
-Every verb is one transaction (the worktree and change-watcher probes are read-only). Composite chores are not verbs: ``session_retention``'s ``run_auto_prune_and_vacuum``, ``run_auto_archive`` and ``archive_sessions``, ``hermes_cli.session_export.assert_exports_safe`` and lineage adoption are helpers outside the store that call these verbs; the plugin hook, retired-media collection and transcript-file removal after a delete run in ``after_sessions_removed`` over the ids a verb returns.
+Every verb is one transaction (the worktree, change-watcher and orphan-reference probes are read-only). Composite chores are not verbs: ``session_retention``'s ``run_auto_prune_and_vacuum``, ``run_auto_archive`` and ``archive_sessions``, ``hermes_cli.session_export.assert_exports_safe`` and lineage adoption are helpers outside the store that call these verbs; the plugin hook, retired-media collection and transcript-file removal after a delete run in ``after_sessions_removed`` over the ids a verb returns.
 
 Prune selection: ``older_than_days`` becomes ``last_active_before = now - days * 86400`` unless the criteria set ``last_active_before`` or ``started_before``; a negative value is a ``ValueError``. Only ended rows match unless ``include_open``. Recency (``last_active``) is the freshest of ``last_activity_at`` and the newest stored message timestamp, and ``started_at`` only when the row has neither. ``last_active_before`` also requires an orphan-swept row (``end_reason == ORPHAN_REAP_END_REASON``) to have ended before the cutoff. ``*_like`` filters are case-insensitive substrings, ``provider`` is compared lower-cased, ``cwd_prefix`` is the exact cwd or a path below it, the message bounds read the stored ``message_count``, the token bounds input plus output tokens, the cost bounds the actual cost else the estimate else 0, the tool-call bounds the stored ``tool_call_count``; numeric bounds are inclusive and an empty text filter is unset. ``archived`` is tri-state. Pinned rows, and the unpinned continuations of a pinned segment, are excluded unless ``include_pinned``. ``lineage_tips_only`` drops compression-ended rows and rows titled :data:`~persistence.conversation.sessions.CANONICAL_BOT_CHAT_TITLE`.
 """
@@ -37,6 +37,8 @@ __all__ = [
     "ForeignOrigin",
     "ForeignTurn",
     "ImportResult",
+    "OrphanReferenceReport",
+    "OrphanReferenceViolation",
     "PruneCandidate",
     "PruneCriteria",
     "PruneReclaimEstimate",
@@ -408,6 +410,40 @@ class ImportResult:
 
 
 @dataclass(frozen=True, slots=True)
+class OrphanReferenceViolation:
+    """One foreign-key class that still has dangling child rows: ``rows`` rows of
+    ``child_table`` name a missing ``parent_table`` row. It carries table names and a
+    count only, never an id, a path or row content."""
+
+    child_table: str
+    parent_table: str
+    rows: int
+
+
+@dataclass(frozen=True, slots=True)
+class OrphanReferenceReport:
+    """The read-only answer of ``SessionMaintenance.inspect_orphan_references``:
+    every residual foreign-key violation grouped by (child table, parent table).
+
+    An empty ``violations`` tuple means SQLite's ``foreign_key_check`` found none.
+    Nothing is reconstructed, deleted, moved or relinked to produce it: an owner
+    whose deletion history is unknown must never be resurrected, so the report is
+    the safe output and an explicit offline recovery is the repair path.
+    """
+
+    violations: tuple[OrphanReferenceViolation, ...] = ()
+
+    @property
+    def total_rows(self) -> int:
+        """Dangling child rows across every reported class."""
+        return sum(violation.rows for violation in self.violations)
+
+    @property
+    def clean(self) -> bool:
+        return not self.violations
+
+
+@dataclass(frozen=True, slots=True)
 class TreeServeFacts:
     """What the store says about a retained worktree (hermes_cli/worktree_ops.py:810-835): ``served`` when a session inside it is open or holds an active loop, heartbeat or goal; otherwise the local chat ids of its sessions, for the caller's cron check."""
 
@@ -433,6 +469,10 @@ class SessionMaintenance(Protocol):
 
     def sweep_orphaned_sessions(self, *, max_idle_seconds: float, sources: tuple[str, ...] = ('tui', 'desktop', 'subagent'), exclude_ids: tuple[str, ...] = (), exclude_pinned: bool = False, heartbeat_staleness_seconds: Optional[float] = None, heartbeat_ownership_grace_seconds: Optional[float] = None, respect_gateway_heartbeats: bool = True) -> tuple[SessionId, ...]:
         """End the open rows of ``sources`` whose ``started_at`` and recency are both older than ``max_idle_seconds``, with ``end_reason = ORPHAN_REAP_END_REASON``, and return their ids. ``max_idle_seconds <= 0`` or no non-empty source returns () without store access. Spared: ``exclude_ids``, pinned rows (and continuations of a pinned segment) under ``exclude_pinned``, rows under a live turn lease or compression lock, and, with ``respect_gateway_heartbeats``, rows a live backend could own (a heartbeat within the staleness window, default ``2 * max_idle_seconds``, whose ``started_at`` is at most the row's ``started_at`` plus the grace, default the staleness). Selection and update are one write."""
+        ...
+
+    def inspect_orphan_references(self) -> OrphanReferenceReport:
+        """Read-only integrity probe: group every dangling foreign-key row by (child table, parent table) and return counts only. It never writes: no owner session is reconstructed (a reclaimed sweep tombstone leaves no deletion history to distinguish a deleted id from a lost owner), no child row is deleted or moved, and no parent edge or prompt reference is rewritten. An empty report is a clean store; a non-empty one is preserved data awaiting explicit offline recovery."""
         ...
 
     def compact_settled_results(self) -> int:

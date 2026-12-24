@@ -1,6 +1,6 @@
-"""``SessionMaintenance`` on SQLite: the prune selection and delete, the ghost and orphan sweeps, the idle archive,
-backend heartbeats, the export bound, the session projection digest and the retained-worktree reads, each one
-transaction or read through the store holder. The export and import verbs come from ``SessionPortability``.
+"""``SessionMaintenance`` on SQLite: the prune selection and delete, the ghost and orphan sweeps, the read-only
+orphan-reference report, the idle archive, backend heartbeats, the export bound, the session projection digest and
+the retained-worktree reads, each one transaction or read through the store holder. The export and import verbs come from ``SessionPortability``.
 
 Post-commit effects of a delete (the delete hook, retired media, transcript files) are not run here: callers run
 them over the ids ``prune_sessions`` and ``prune_empty_ghost_sessions`` return."""
@@ -27,6 +27,7 @@ from persistence.core.identity import SessionId
 from persistence.housekeeping.maintenance import (
     SESSION_CHANGE_JOURNAL, SESSION_PROJECTION_FIELDS,
     STALE_OPEN_EMPTY_MIN_AGE, STALE_OPEN_EMPTY_SOURCES,
+    OrphanReferenceReport, OrphanReferenceViolation,
     PruneCandidate, PruneCriteria, PruneReclaimEstimate, PruneResult, SessionChangeWindow, SessionFingerprint, TreeServeFacts,
     session_fingerprints,
 )
@@ -574,6 +575,28 @@ class SQLiteSessionMaintenance(SessionPortability):
         with translated():
             holder = self._store.holder()
             return tuple(SessionId(sid) for sid in holder._execute_write(_do) or [])
+
+    def inspect_orphan_references(self) -> OrphanReferenceReport:
+        """Read-only FK integrity report: every dangling row grouped by (child table, parent table).
+
+        The report is counts only, so it can never leak a session id, a transcript,
+        a path or a prompt hash. It deliberately repairs nothing: once a sweep's
+        expiring tombstone is reclaimed, the store cannot tell a deleted id from an
+        owner that was merely lost, and resurrecting it pinned would undo the
+        deletion. Child rows stay exactly where they are for an explicit offline
+        recovery to judge.
+        """
+        with translated():
+            with self._store.holder()._read_ctx() as conn:
+                rows = conn.execute("PRAGMA foreign_key_check").fetchall()
+        counts: dict[tuple[str, str], int] = {}
+        for child_table, _rowid, parent_table, _fk_index in rows:
+            key = (str(child_table), str(parent_table))
+            counts[key] = counts.get(key, 0) + 1
+        return OrphanReferenceReport(tuple(
+            OrphanReferenceViolation(child, parent, rows)
+            for (child, parent), rows in sorted(counts.items())
+        ))
 
     def compact_settled_results(self) -> int:
         with translated():

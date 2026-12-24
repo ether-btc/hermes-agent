@@ -495,6 +495,17 @@ def test_retained_tree_is_live_reads_sessions_inside_the_tree(backend, scope_a, 
     assert store_a.maintenance.retained_tree_is_live(str(tree), pending_only=True) is True
 
 
+def test_inspect_orphan_references_is_clean_and_read_only(backend, scope_a):
+    store_a = backend.open(scope_a)
+    store_a.maintenance.import_sessions([_payload("s-inspect")])
+    before = store_a.maintenance.export_session(SessionId("s-inspect"))
+    report = store_a.maintenance.inspect_orphan_references()
+    # CONTRACT: a consistent store reports no dangling references, as counts only.
+    assert report.clean and report.total_rows == 0 and report.violations == ()
+    # CONTRACT: the probe is read-only; the session and its transcript are unchanged.
+    assert store_a.maintenance.export_session(SessionId("s-inspect")) == before
+
+
 def test_tree_served_sessions_reads_open_rows_and_active_schedules(backend, scope_a, tmp_path):
     store_a = backend.open(scope_a)
     tree = str(tmp_path / "wt")

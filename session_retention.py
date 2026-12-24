@@ -186,6 +186,84 @@ def _seconds_since(now: float, raw) -> Optional[float]:
         return None
 
 
+#: A failed orphan inspection retries on a bounded exponential backoff instead of
+#: waiting out the whole maintenance interval; the cap is the interval itself.
+_ORPHAN_INSPECT_RETRY_BASE_SECONDS = 300.0
+_ORPHAN_INSPECT_STAMP = "last_orphan_inspection"
+_ORPHAN_INSPECT_FAILURES = "orphan_inspection_failures"
+_ORPHAN_INSPECT_RETRY_AFTER = "orphan_inspection_retry_after"
+
+
+def _meta_float(store, key: str) -> float:
+    """A numeric ``state_meta`` value; unset or corrupt reads as 0.0."""
+    try:
+        return float(store.state_meta.get(key) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def maybe_inspect_orphan_references(store, *, min_interval_hours: int = 24) -> dict[str, Any]:
+    """Read-only FK integrity report, throttled per store and shared by every caller.
+
+    Runs ``SessionMaintenance.inspect_orphan_references`` at most once per
+    ``min_interval_hours``. The success stamp is written only after a completed read.
+    A failed read is not stamped as success: it records the failure count and a retry
+    deadline that doubles from 300s up to the interval, so a persistent failure backs
+    off instead of running on every tick while a transient one is retried long before
+    the next full interval.
+
+    Never raises: a failure logs a warning and returns ``"error"``. Returns
+    ``{"skipped": bool}`` plus ``"report"`` (an ``OrphanReferenceReport``) on a run.
+    """
+    result: dict[str, Any] = {"skipped": False}
+    try:
+        now = time.time()
+        if _meta_float(store, _ORPHAN_INSPECT_RETRY_AFTER) > now:
+            result["skipped"] = True
+            return result
+        since = _seconds_since(now, store.state_meta.get(_ORPHAN_INSPECT_STAMP))
+        if since is not None and since < min_interval_hours * 3600:
+            result["skipped"] = True
+            return result
+        try:
+            result["report"] = store.maintenance.inspect_orphan_references()
+        except Exception as exc:  # health: allow BLE001 -- a failed probe backs off; it never raises
+            failures = min(int(_meta_float(store, _ORPHAN_INSPECT_FAILURES)) + 1, 64)
+            ceiling = max(0.0, float(min_interval_hours) * 3600)
+            delay = min(ceiling, _ORPHAN_INSPECT_RETRY_BASE_SECONDS * 2 ** (failures - 1)) if ceiling else 0.0
+            store.state_meta.set(_ORPHAN_INSPECT_FAILURES, str(failures))
+            store.state_meta.set(_ORPHAN_INSPECT_RETRY_AFTER, str(now + delay))
+            logger.warning(
+                "state.db orphan inspection failed (attempt %d, retrying in %ds): %s",
+                failures, delay, exc)
+            result["error"] = str(exc)
+            return result
+        store.state_meta.set(_ORPHAN_INSPECT_STAMP, str(now))
+        store.state_meta.set(_ORPHAN_INSPECT_FAILURES, "0")
+        store.state_meta.set(_ORPHAN_INSPECT_RETRY_AFTER, "0")
+        return result
+    except Exception as exc:  # health: allow BLE001 -- never raise out of maintenance
+        logger.warning("state.db orphan inspection failed: %s", exc)
+        result["error"] = str(exc)
+        return result
+
+
+def _record_orphan_report(store, result: dict[str, Any], min_interval_hours: int) -> None:
+    """Run the throttled read-only probe and surface any residual violations.
+
+    Only table names and counts are logged: the report carries no ids or content.
+    """
+    report = maybe_inspect_orphan_references(store, min_interval_hours=min_interval_hours).get("report")
+    if report is None or report.clean:
+        return
+    result["orphan_references"] = report
+    logger.warning(
+        "state.db reference integrity: %d dangling row(s) (%s); nothing was changed. "
+        "Review them with an explicit offline session recovery.",
+        report.total_rows,
+        ", ".join(f"{v.child_table}->{v.parent_table}={v.rows}" for v in report.violations))
+
+
 def run_auto_prune_and_vacuum(
     store, admin: StoreAdmin | AdminUnsupported | None, *, store_home, media_root: str, retention_days: int = 90, min_interval_hours: int = 24, vacuum: bool = True,
     sessions_dir: Optional[Path] = None, min_vacuum_interval_days: int = 30,
@@ -193,9 +271,11 @@ def run_auto_prune_and_vacuum(
 ) -> dict[str, Any]:
     """Idempotent startup auto-maintenance (never raises): prune inactive sessions, reap stale open state-owned rows, optional VACUUM.
 
-    Only a completed regular prune stamps ``last_auto_prune`` to start the ``min_interval_hours`` throttle. Stale-open reconciliation: cron, kanban, subagent and one-shot CLI rows never set ``ended_at`` when their process dies and prune only deletes ended rows, so after pruning, open rows from ``AUTO_PRUNE_STALE_OPEN_SOURCES`` older than ``retention_days`` are closed (``startup_orphan_reap``); they stay resumable and age from their close. Untitled, message-less open rows of the fire-driven subset ``STALE_OPEN_EMPTY_SOURCES`` hold nothing to resume, so they are deleted outright once ``STALE_OPEN_EMPTY_MIN_AGE`` old and equally idle (``reaped_open_empty``) instead of waiting out the sweep. Transcript files of pruned sessions under *sessions_dir* are removed in the same sweep. Messaging and UI sources are never touched here.
+    Only a completed regular prune stamps ``last_auto_prune`` to start the ``min_interval_hours`` throttle. The read-only
+    orphan-reference probe has its own throttle and bounded retry, so it also runs when the prune is throttled and reports
+    (never repairs) residual foreign-key violations. Stale-open reconciliation: cron, kanban, subagent and one-shot CLI rows never set ``ended_at`` when their process dies and prune only deletes ended rows, so after pruning, open rows from ``AUTO_PRUNE_STALE_OPEN_SOURCES`` older than ``retention_days`` are closed (``startup_orphan_reap``); they stay resumable and age from their close. Untitled, message-less open rows of the fire-driven subset ``STALE_OPEN_EMPTY_SOURCES`` hold nothing to resume, so they are deleted outright once ``STALE_OPEN_EMPTY_MIN_AGE`` old and equally idle (``reaped_open_empty``) instead of waiting out the sweep. Transcript files of pruned sessions under *sessions_dir* are removed in the same sweep. Messaging and UI sources are never touched here.
 
-    *admin* is the store's physical admin handle, or ``AdminUnsupported`` (or None) when the backend has none. With it, the pass holds the auto-maintenance lock (held elsewhere: skipped) and may VACUUM: only when rows were freed, ``min_vacuum_interval_days`` passed since ``last_vacuum``, no other holder blocks it and the freelist ratio is above ``min_vacuum_freelist_ratio``. Without it, the lock and VACUUM steps are skipped. Returns ``{"skipped", "pruned", "reaped_open_empty", "closed", "vacuumed"}`` plus ``"freelist_ratio"`` when a VACUUM was considered, ``"vacuum_skipped_holders"`` when holders blocked it and ``"error"`` on failure.
+    *admin* is the store's physical admin handle, or ``AdminUnsupported`` (or None) when the backend has none. With it, the pass holds the auto-maintenance lock (held elsewhere: skipped) and may VACUUM: only when rows were freed, ``min_vacuum_interval_days`` passed since ``last_vacuum``, no other holder blocks it and the freelist ratio is above ``min_vacuum_freelist_ratio``. Without it, the lock and VACUUM steps are skipped. Returns ``{"skipped", "pruned", "reaped_open_empty", "closed", "vacuumed"}`` plus ``"orphan_references"`` (an ``OrphanReferenceReport``) only when residual foreign-key violations were found, ``"freelist_ratio"`` when a VACUUM was considered, ``"vacuum_skipped_holders"`` when holders blocked it and ``"error"`` on failure.
     """
     result: dict[str, Any] = {"skipped": False, "pruned": 0, "reaped_open_empty": 0, "closed": 0, "vacuumed": False}
     if retention_days is None or retention_days < 0:
@@ -219,6 +299,9 @@ def run_auto_prune_and_vacuum(
         now = time.time()
         since_prune = _seconds_since(now, store.state_meta.get("last_auto_prune"))
         if since_prune is not None and since_prune < min_interval_hours * 3600:
+            # The probe keeps its own gate and retry deadline: a failed read must not
+            # wait a whole prune interval just because the prune was throttled.
+            _record_orphan_report(store, result, min_interval_hours)
             result["skipped"] = True
             return result
         # Prune first: orphans closed below get a full retention window.
@@ -257,6 +340,10 @@ def run_auto_prune_and_vacuum(
             respect_gateway_heartbeats=False,  # state-owned lifecycles, not gateway heartbeats
         )
         result["closed"] = len(closed)
+        # Read-only integrity report on its own throttle: it never reconstructs an
+        # owner, deletes a child row or rewrites an edge, so a failure cannot starve
+        # the VACUUM consideration or the throttle stamp below it.
+        _record_orphan_report(store, result, min_interval_hours)
         # VACUUM only if rows were freed, the time throttle passed AND the
         # freelist ratio passed: it holds an exclusive lock for a full rewrite.
         since_vacuum = _seconds_since(now, store.state_meta.get("last_vacuum"))
