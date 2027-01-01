@@ -10,6 +10,164 @@ class CronExecutionUnknown(RuntimeError):
     """The owner may have accepted this fire; never book it as failed or re-fire."""
 
 
+def is_update_fence(exc: BaseException) -> bool:
+    """True for the exact ``_fenced_verdict`` refusal while an update owns the install.
+
+    ``ensure_gateway_runtime`` refuses to start or replace the gateway under this fence, so a
+    fresh fire was never admitted and no agent ran. Other ``GatewayUnavailableError`` verdicts
+    (``starting``, ``inaccessible``, ...) are not the update fence and keep their current path."""
+    from hermes_cli.gateway_client import GatewayUnavailableError
+
+    return (isinstance(exc, GatewayUnavailableError)
+            and exc.state == 'draining' and exc.reason_code == 'update_paused')
+
+
+def _update_fence_since(job):
+    """This occurrence's first hold start; reset when occurrence or last_fire_error changes."""
+    from cron import jobs as J
+
+    stamp = job.get('last_fire_error') or {}
+    return J._parse_aware(stamp.get('update_fence_since')) if isinstance(stamp, dict) else None
+
+
+def _update_fence_due(job):
+    """Occurrence identity is UTC, but next_run_at must carry the schedule's local offset.
+
+    In particular an unpinned Chicago job written as UTC trips the due scan's timezone-migration
+    repair, which interprets UTC wall digits as a future local time and skips the occurrence.
+    Use the same zone helper/normalizer as the due scan, not scheduled_instant's wire format.
+    """
+    from cron import jobs as J, jobs_time
+
+    due = J._parse_aware(job.get('_scheduled_instant'), jobs_time.zone_for_job(job))
+    return due.isoformat() if due is not None else None
+
+
+def _update_fence_active():
+    """Read the same install/profile markers as ensure_gateway_runtime; never spawn a gateway."""
+    from hermes_cli.gateway_runtime import _update_fenced
+    from hermes_constants import get_default_hermes_root, get_hermes_home, get_process_hermes_home
+
+    return _update_fenced({get_hermes_home(), get_process_hermes_home(), get_default_hermes_root()})
+
+
+def defer_update_fenced_jobs(due_jobs):
+    """Cool down known update refusals BEFORE advance, execution creation or worker launch.
+
+    Reuse the unreachable ladder's first delay (5m), not a new knob. At the dispatch hold's
+    existing maximum (30m) this gate opens and the next fence refusal fails normally, with
+    an incident and notice. Read-only fence discovery lets a recovered install retry immediately.
+    """
+    from cron import jobs as J
+    from cron.dispatch_hold import MAX_EXTENSION_SECONDS, note_held
+    from cron.unreachable_retry import RETRY_DELAYS_SECONDS
+
+    now = J._hermes_now()
+    admitted = []
+    active = None  # at most one read-only marker check per tick, and only for known holds
+    for job in due_jobs:
+        stamp = job.get('last_fire_error') or {}
+        since = _update_fence_since(job)
+        at = J._parse_aware(stamp.get('at')) if isinstance(stamp, dict) else None
+        if (job.get('no_agent') or since is None or at is None
+                or not 0 <= J._elapsed_seconds(now, since) < MAX_EXTENSION_SECONDS
+                or not 0 <= J._elapsed_seconds(now, at) < RETRY_DELAYS_SECONDS[0]):
+            admitted.append(job)
+            continue
+        if active is None:
+            active = _update_fence_active()
+        if not active:
+            admitted.append(job)
+            continue
+
+        def apply(jobs, _i, stored):
+            # Never clear a concurrent fire's claims or overwrite an edit/new run-now.
+            if (stored.get('fire_claim') is not None
+                    or stored.get('last_fire_error') != stamp
+                    or any(stored.get(key) != job.get(key) for key in (
+                        'schedule', 'timezone', 'enabled', 'state', 'manual_run_at',
+                        'manual_run_prompt', 'last_dispatch', 'run_claim'))):
+                return False
+            stored.pop('pending_slot', None)
+            if stored.get('run_claim') is not None:
+                stored['run_claim'] = None
+            due = _update_fence_due(job)
+            if due is not None:
+                stored['next_run_at'] = due
+            J.save_jobs(jobs)
+            return True
+
+        if J._under_fire_fence(job['id'], lambda: J._with_job(job['id'], apply, False)):
+            note_held()
+        else:
+            admitted.append(job)  # race/changed job: let the ordinary claim decide
+    return admitted
+
+
+def hold_update_fenced_fire(job, execution_id, fire_owner=None, *, dispatch_claimed=False) -> bool:
+    """Hold definite non-admission for at most dispatch_hold's existing 30 minute window.
+
+    Restore the occurrence and refund a one-shot's dispatch under its owner fence. Manual fires
+    are dropped (not retried): consume only their own prompt markers, preserving a new run-now
+    queued during the fire via extra_fire's bookkeeping. Return False at the bound so the caller
+    books the ORIGINAL refusal as a normal failure, including incident and notice.
+    """
+    from cron import executions as E, extra_fire
+    from cron import jobs as J
+    from cron.dispatch_hold import MAX_EXTENSION_SECONDS, note_held
+
+    job_id = str(job['id'])
+    due = _update_fence_due(job)
+    restore_due = due is not None and job.get('schedule', {}).get('kind') in {'cron', 'interval'}
+    undo_dispatch = bool(dispatch_claimed and job.get('schedule', {}).get('kind') == 'once'
+                         and not extra_fire.is_extra(job))
+
+    def apply(jobs, _i, stored):
+        if fire_owner is not None:
+            claim = stored.get('fire_claim')
+            if not isinstance(claim, dict) or claim.get('by') != fire_owner:
+                return False  # claim moved; never touch the replacement owner's state
+        elif stored.get('fire_claim') is not None:
+            return False  # an unclaimed/direct caller cannot release somebody else's claim
+        occ = due
+        prev = stored.get('last_fire_error') or {}
+        prev_since = J._parse_aware(prev.get('update_fence_since')) if isinstance(prev, dict) else None
+        now = J._hermes_now()
+        since = (prev_since if isinstance(prev, dict) and prev.get('update_fence_due') == occ
+                 and prev_since is not None else now)
+        if J._elapsed_seconds(now, since) < 0:
+            since = now  # clock rollback/corrupt future stamps must not create an hours-long hold
+        if J._elapsed_seconds(now, since) >= MAX_EXTENSION_SECONDS:
+            return False  # stop suppressing failures: the caller records and notifies normally
+        stored['last_fire_error'] = {
+            'at': now.isoformat(), 'update_fence_since': since.isoformat(), 'update_fence_due': occ,
+            'detail': 'Held: gateway fenced for update; retry in 5 minutes; hold limited to 30 minutes.'}
+        # A run-now queued AFTER this claim is its own fire. Do not consume its markers/slot.
+        queued = extra_fire.queued(stored)
+        if not queued:
+            for key in ('manual_run_at', extra_fire.RESTORE_KEY, 'manual_run_prompt'):
+                stored.pop(key, None)
+        stored['fire_claim'] = None
+        stored.pop('pending_slot', None)
+        if stored.get('run_claim') is not None:
+            stored['run_claim'] = None
+        if restore_due and not queued:
+            stored['next_run_at'] = due
+        if undo_dispatch:
+            repeat = stored.get('repeat')
+            if isinstance(repeat, dict) and isinstance(repeat.get('completed'), int) and repeat['completed'] > 0:
+                repeat['completed'] -= 1
+        J.save_jobs(jobs)
+        return True
+
+    if not J._under_fire_fence(job_id, lambda: J._with_job(job_id, apply, False)):
+        return False
+    note_held()
+    E.finish_execution(execution_id, success=False, cancelled=True,
+                       error='held: gateway fenced for update')
+    return True
+
+
 def job_executes_in_gateway(job: dict) -> bool:
     """Whether *job*'s work runs inside the gateway process via ``run_canonical_job``.
 
@@ -215,6 +373,9 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
     except Exception as exc:
         if attempted:
             raise CronExecutionUnknown(f'Cron execution unverified; reconcile {journal}: {exc}') from exc
+        if is_update_fence(exc):
+            # Held, not failed: the firer restores the due instant without incident or notice.
+            raise
         error = f'{error_type_name(exc)}: {exc}'
         return False, f'# Cron Job: {job["id"]} (FAILED)\n\n{error}\n', '', error
 

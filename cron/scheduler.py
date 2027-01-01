@@ -540,7 +540,7 @@ def _resolve_job_reasoning_config(job: dict, cfg: dict, model: str) -> dict | No
 
 from cron.jobs import (
     _ensure_cron_dir, advance_next_runs, claim_dispatch, claim_job_for_fire, fire_claim_fence,
-    clear_run_claim, get_due_jobs, heartbeat_fire_claim, heartbeat_run_claim, mark_job_run,
+    clear_run_claim, heartbeat_fire_claim, heartbeat_run_claim, mark_job_run,
     save_job_output, self_removal_delivery_allowed, self_removal_delivery_scope, use_cron_store)
 from cron.jobs_normalize import TOOLSETS_DEFAULTED
 from cron import job_args as _job_args, store_health
@@ -3123,6 +3123,7 @@ def _run_one_job_body(
 
     delivery_attempted = False
     delivery_error = None
+    dispatch_claimed = False
 
     _fire_scope_tokens = None
     _terminal_scope_token = None
@@ -3137,7 +3138,8 @@ def _run_one_job_body(
         # re-fire it forever on restart. No-op for recurring/infinite jobs (at-most-times).
         # This lives here in the shared body so BOTH the built-in ticker and the external provider (Chronos
         # fire_due) get at-most-times semantics. See #38758.
-        if not claim_dispatch(job["id"]):
+        dispatch_claimed = bool(claim_dispatch(job["id"]))
+        if not dispatch_claimed:
             logger.info(
                 "Job '%s': one-shot dispatch limit reached — skipping",
                 job.get("name", job["id"]))
@@ -3247,7 +3249,19 @@ def _run_one_job_body(
         return finish_completed_run(d, fire_owner, execution_id, adapters=adapters, loop=loop)
 
     except BaseException as e:
-        from cron.scheduler_authority import CronExecutionUnknown
+        from cron.scheduler_authority import CronExecutionUnknown, hold_update_fenced_fire, is_update_fence
+        if is_update_fence(e):
+            try:
+                held = hold_update_fenced_fire(
+                    job, execution_id, fire_owner, dispatch_claimed=dispatch_claimed)
+            except Exception:
+                # A failed save/hold must not mask the refusal or skip ordinary failure records.
+                logger.exception("Job '%s': could not hold update-fenced fire; recording refusal", job["id"])
+            else:
+                if held:
+                    logger.warning(
+                        "Job '%s': held — gateway fenced for update; retry in 5 minutes (30m limit)", job["id"])
+                    return True
         if isinstance(e, CronExecutionUnknown):
             from cron.executions import give_up_execution
             from cron.jobs_error_text import sanitize_persisted_error
@@ -4051,6 +4065,14 @@ def _sweep_mcp_orphans() -> None:
         _kill_orphaned_mcp_children()
     except Exception as _e:
         logger.debug("Post-tick MCP orphan cleanup failed: %s", _e)
+
+
+def get_due_jobs() -> list:
+    """Apply update-fence cooldown before the tick advances slots or creates execution rows."""
+    from cron.jobs import get_due_jobs as scan_due_jobs
+    from cron.scheduler_authority import defer_update_fenced_jobs
+
+    return defer_update_fenced_jobs(scan_due_jobs())
 
 
 def _process_due_job(job: dict, adapters, loop, verbose: bool) -> bool:
